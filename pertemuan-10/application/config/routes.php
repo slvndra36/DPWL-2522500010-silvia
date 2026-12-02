@@ -57,7 +57,7 @@ $route['admin/verifikasi/proses'] = 'Verifikasi_controller/proses';
 $route['admin/verifikasi/bukti'] = 'Verifikasi_controller/bukti';
 
 // Route P10 - Pelunasan dan Dokumen Transaksi
-$route['admin/pembayaran/pelunasan']               = 'Pembayaran_controller/pelunasanIndex';
-$route['admin/pembayaran/pelunasan/proses/(:any)'] = 'Pembayaran_controller/prosesPelunasan/$1';
-$route['admin/pembayaran/dokumen/(:any)']          = 'Pembayaran_controller/dokumenTransaksi/$1';
-$route['admin/pembayaran/pelunasan/(:any)']        = 'Pembayaran_controller/pelunasanDetail/$1';
+$route['admin/pembayaran/pelunasan'] = 'Pembayaran_controller/pelunasanIndex'; 
+$route['admin/pembayaran/pelunasan/proses/(:any)'] = 'Pembayaran_controller/prosesPelunasan/$1'; 
+$route['admin/pembayaran/dokumen/(:any)'] = 'Pembayaran_controller/dokumenTransaksi/$1'; 
+$route['admin/pembayaran/pelunasan/(:any)'] = 'Pembayaran_controller/pelunasanDetail/$1';

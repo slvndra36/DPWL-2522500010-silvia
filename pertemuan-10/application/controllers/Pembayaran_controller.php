@@ -7,6 +7,25 @@ require_once APPPATH . 'models/Transaksi_model.php';
 require_once APPPATH . 'helpers/csrf_helper.php';
 require_once APPPATH . 'helpers/bukti_helper.php';
 
+// Helper auth admin: dimuat jika file-nya ada (sesuaikan nama file bila berbeda).
+$authHelperPath = APPPATH . 'helpers/auth_helper.php';
+if (is_file($authHelperPath)) {
+    require_once $authHelperPath;
+}
+unset($authHelperPath);
+
+// Fungsi cadangan: hanya dibuat jika belum didefinisikan di helper mana pun.
+if (!function_exists('require_admin_login')) {
+    function require_admin_login(): void
+    {
+        if (trim((string) ($_SESSION['admin_username'] ?? '')) === '') {
+            // Sesuaikan URI login admin dengan route yang sebenarnya.
+            header('Location: ' . site_url('auth/login-admin'));
+            exit;
+        }
+    }
+}
+
 class Pembayaran_controller extends Controller
 {
     private Pembayaran_model $pembayaranModel;
@@ -323,8 +342,7 @@ class Pembayaran_controller extends Controller
             $this->redirectPelunasanDenganPesan(
                 'admin/pembayaran/pelunasan/' . str_replace('/', '~', $kodeSewa),
                 'error',
-                'Pelunasan belum berhasil dicatat. Pastikan transaksi masih memiliki ' .
-                'sisa kewajiban dan belum pernah dilunasi.'
+                'Gagal memproses pelunasan: ' . $e->getMessage()
             );
         }
     }

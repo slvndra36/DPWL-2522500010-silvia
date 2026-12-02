@@ -19,14 +19,15 @@ class Pembayaran_model
     ): mysqli_stmt {
         $stmt = $this->db->prepare($sql);
         if (!$stmt) {
-            throw new RuntimeException($konteks . ' gagal disiapkan.');
+            throw new RuntimeException($konteks . ' gagal disiapkan: ' . $this->db->error);
         }
         if ($tipe !== '') {
             $stmt->bind_param($tipe, ...$param);
         }
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
-            throw new RuntimeException($konteks . ' gagal dijalankan.');
+            throw new RuntimeException($konteks . ' gagal dijalankan: ' . $err);
         }
         return $stmt;
     }
@@ -109,11 +110,6 @@ class Pembayaran_model
 
     /**
      * Menyimpan bukti transfer DP dengan meng-UPDATE record DP yang dibuat saat checkout.
-     * Boleh dipanggil ulang selama DP belum 'valid' (mengganti bukti, atau mengunggah
-     * ulang setelah 'invalid'). Mengembalikan nama file bukti lama (atau null)
-     * agar Controller dapat menghapusnya setelah commit.
-     *
-     * @throws InvalidArgumentException untuk pelanggaran aturan bisnis (aman ditampilkan).
      */
     public function simpanBuktiDp(
         string $kodeSewa,
@@ -192,7 +188,6 @@ class Pembayaran_model
     // Sisi admin - Verifikasi DP (P9)
     // ---------------------------------------------------------------
 
-    // Daftar DP untuk admin. $status null = semua; selain itu: pending | valid | invalid.
     public function getDaftarDpAdmin(?string $status): array
     {
         $sql = "SELECT
@@ -225,7 +220,6 @@ class Pembayaran_model
         return $hasil;
     }
 
-    // Nama berkas bukti pada record DP (null jika record tidak ada atau belum ada bukti).
     public function getBuktiDpAdmin(string $kodeBayar): ?string
     {
         $stmt = $this->siapkan(
@@ -245,14 +239,53 @@ class Pembayaran_model
         return $nama === '' ? null : $nama;
     }
 
-    /**
-     * Verifikasi DP oleh admin.
-     * 'valid'   : sttus_byr = 'valid', tgl_wkt_ver = NOW(), dan t_sewa.status_sewa menjadi 'disetujui'.
-     * 'invalid' : sttus_byr = 'invalid', tgl_wkt_ver = NOW(); t_sewa tetap 'diajukan'
-     *             sehingga penyewa dapat mengunggah ulang bukti pada record DP yang sama.
-     *
-     * @throws InvalidArgumentException untuk pelanggaran aturan bisnis (aman ditampilkan).
-     */
+    public function getDetailDpAdmin(string $kodeBayar): ?array
+    {
+        $stmt = $this->siapkan(
+            "SELECT
+                b.kode_bayar, b.kode_sewa, b.nominal, b.mtode_byr,
+                b.sttus_byr, b.ft_byr, b.tgl_wkt_byr, b.tgl_wkt_ver,
+                s.tgl_mulai, s.tgl_selesai, s.wkt_ambil, s.status_sewa,
+                s.user_plg,
+                p.nm_lngkp, p.nik, p.no_hp, p.almt_lngkp
+            FROM t_bayar b
+            INNER JOIN t_sewa s ON s.kode_sewa = b.kode_sewa
+            LEFT JOIN t_penyewa p ON p.user_plg = s.user_plg
+            WHERE b.kode_bayar = ?
+            AND b.jns_byr = 'dp'
+            LIMIT 1",
+            's',
+            [$kodeBayar],
+            'Pengambilan detail pembayaran DP'
+        );
+        $baris = $stmt->get_result()->fetch_assoc();
+        $stmt->close();
+        if ($baris === null) {
+            return null;
+        }
+
+        $stmt = $this->siapkan(
+            "SELECT p.no_plat, p.hrg_sewa, p.n_hari, m.nm_mobil
+            FROM t_pilih p
+            INNER JOIN t_mobil m ON m.no_plat = p.no_plat
+            WHERE p.kode_sewa = ?
+            ORDER BY m.nm_mobil ASC",
+            's',
+            [$baris['kode_sewa']],
+            'Pengambilan rincian kendaraan'
+        );
+        $detail = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+        $stmt->close();
+
+        $total = 0;
+        foreach ($detail as $item) {
+            $total += (int) $item['hrg_sewa'] * (int) $item['n_hari'];
+        }
+        $baris['detail'] = $detail;
+        $baris['total'] = $total;
+        return $baris;
+    }
+
     public function verifikasiDp(string $kodeBayar, string $keputusan): void
     {
         if (!in_array($keputusan, ['valid', 'invalid'], true)) {
@@ -341,9 +374,8 @@ class Pembayaran_model
     // ---------------------------------------------------------------
 
     /**
-     * P10: Mengambil daftar transaksi yang dapat diproses pelunasannya.
-     * Total transaksi menggunakan snapshot tarif pada t_pilih.
-     * Pembayaran yang mengurangi kewajiban hanya yang berstatus valid.
+     * P10: Mengambil daftar transaksi yang dapat diproses pelunasannya
+     * maupun yang sudah lunas berdasarkan total pembayaran valid.
      */
     public function getDaftarPelunasan(): array
     {
@@ -370,7 +402,7 @@ class Pembayaran_model
             FROM t_sewa s
             INNER JOIN t_penyewa p
                 ON p.user_plg = s.user_plg
-            WHERE s.status_sewa IN ('disetujui', 'lunas')
+            WHERE s.status_sewa NOT IN ('keranjang', 'diajukan', 'ditolak', 'batal', 'dibatalkan')
               AND EXISTS (
                   SELECT 1
                   FROM t_pilih tp
@@ -381,14 +413,15 @@ class Pembayaran_model
 
         if (!$stmt) {
             throw new RuntimeException(
-                'Query daftar pelunasan gagal disiapkan.'
+                'Query daftar pelunasan gagal disiapkan: ' . $this->db->error
             );
         }
 
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
             throw new RuntimeException(
-                'Daftar pelunasan gagal diambil.'
+                'Daftar pelunasan gagal diambil: ' . $err
             );
         }
 
@@ -402,13 +435,13 @@ class Pembayaran_model
                 0,
                 $item['total_transaksi'] - $item['total_terbayar']
             );
+            $item['status_pelunasan'] = $item['sisa_kewajiban'] === 0 ? 'lunas' : 'belum_lunas';
         }
         unset($item);
 
         return array_values(array_filter(
             $daftar,
-            static fn(array $item): bool =>
-                $item['sisa_kewajiban'] > 0 || $item['status_sewa'] === 'lunas'
+            static fn(array $item): bool => $item['total_transaksi'] > 0
         ));
     }
 
@@ -457,15 +490,16 @@ class Pembayaran_model
 
         if (!$stmt) {
             throw new RuntimeException(
-                'Query detail pelunasan gagal disiapkan.'
+                'Query detail pelunasan gagal disiapkan: ' . $this->db->error
             );
         }
 
         $stmt->bind_param('s', $kodeSewa);
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
             throw new RuntimeException(
-                'Detail transaksi pelunasan gagal diambil.'
+                'Detail transaksi pelunasan gagal diambil: ' . $err
             );
         }
 
@@ -482,6 +516,7 @@ class Pembayaran_model
             0,
             $detail['total_transaksi'] - $detail['total_terbayar']
         );
+        $detail['status_pelunasan'] = $detail['sisa_kewajiban'] === 0 ? 'lunas' : 'belum_lunas';
 
         $stmt = $this->db->prepare(
             "SELECT
@@ -500,15 +535,16 @@ class Pembayaran_model
 
         if (!$stmt) {
             throw new RuntimeException(
-                'Query riwayat pembayaran gagal disiapkan.'
+                'Query riwayat pembayaran gagal disiapkan: ' . $this->db->error
             );
         }
 
         $stmt->bind_param('s', $kodeSewa);
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
             throw new RuntimeException(
-                'Riwayat pembayaran gagal diambil.'
+                'Riwayat pembayaran gagal diambil: ' . $err
             );
         }
 
@@ -532,15 +568,16 @@ class Pembayaran_model
 
         if (!$stmt) {
             throw new RuntimeException(
-                'Query detail kendaraan pelunasan gagal disiapkan.'
+                'Query detail kendaraan pelunasan gagal disiapkan: ' . $this->db->error
             );
         }
 
         $stmt->bind_param('s', $kodeSewa);
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
             throw new RuntimeException(
-                'Detail kendaraan pelunasan gagal diambil.'
+                'Detail kendaraan pelunasan gagal diambil: ' . $err
             );
         }
 
@@ -553,7 +590,6 @@ class Pembayaran_model
 
     /**
      * P10: Membuat kode pembayaran dengan format PAY/YYYYMMDD/NN.
-     * Pemanggil harus memegang named lock pembayaran harian.
      */
     private function buatKodeBayarPelunasan(string $tanggalKode): string
     {
@@ -568,15 +604,16 @@ class Pembayaran_model
 
         if (!$stmt) {
             throw new RuntimeException(
-                'Pembuatan kode pembayaran gagal disiapkan.'
+                'Pembuatan kode pembayaran gagal disiapkan: ' . $this->db->error
             );
         }
 
         $stmt->bind_param('s', $pola);
         if (!$stmt->execute()) {
+            $err = $stmt->error;
             $stmt->close();
             throw new RuntimeException(
-                'Pembuatan kode pembayaran gagal dijalankan.'
+                'Pembuatan kode pembayaran gagal dijalankan: ' . $err
             );
         }
 
@@ -589,8 +626,8 @@ class Pembayaran_model
             $nomorBerikutnya = ((int) end($bagianKode)) + 1;
 
             if ($nomorBerikutnya > 99) {
-                throw new RuntimeException(
-                    'Nomor pembayaran harian telah mencapai batas 99.'
+                throw new InvalidArgumentException(
+                    'Nomor pembayaran harian telah mencapai batas maksimal (99).'
                 );
             }
         }
@@ -599,10 +636,8 @@ class Pembayaran_model
     }
 
     /**
-     * P10: Mencatat pelunasan langsung oleh admin.
-     * Pembayaran langsung dicatat sebagai valid.
-     * Status transaksi diperbarui menjadi lunas dalam transaksi database
-     * yang sama. Status kendaraan tidak diubah pada P10.
+     * P10: Mencatat pelunasan langsung oleh admin ke t_bayar
+     * tanpa mengubah struktur/ENUM tabel t_sewa.
      */
     public function simpanPelunasan(
         string $kodeSewa,
@@ -635,8 +670,6 @@ class Pembayaran_model
             $namaFileBukti = null;
         }
 
-        // Harus sama dengan kunci yang digunakan Transaksi_model::checkout()
-        // ketika membuat kode pembayaran DP.
         $namaKunci = 'dpwl_payment_code_sequence';
         $kunciDiperoleh = false;
         $transaksiDimulai = false;
@@ -647,15 +680,16 @@ class Pembayaran_model
             );
             if (!$stmt) {
                 throw new RuntimeException(
-                    'Kunci pembuatan kode pembayaran gagal disiapkan.'
+                    'Kunci pembuatan kode pembayaran gagal disiapkan: ' . $this->db->error
                 );
             }
 
             $stmt->bind_param('s', $namaKunci);
             if (!$stmt->execute()) {
+                $err = $stmt->error;
                 $stmt->close();
                 throw new RuntimeException(
-                    'Kunci pembuatan kode pembayaran gagal dijalankan.'
+                    'Kunci pembuatan kode pembayaran gagal dijalankan: ' . $err
                 );
             }
 
@@ -663,8 +697,8 @@ class Pembayaran_model
             $stmt->close();
 
             if ((int) ($hasilKunci['lock_status'] ?? 0) !== 1) {
-                throw new RuntimeException(
-                    'Proses pembayaran sedang digunakan. Silakan coba kembali.'
+                throw new InvalidArgumentException(
+                    'Proses pembayaran sedang digunakan oleh sesi lain. Silakan coba kembali.'
                 );
             }
 
@@ -673,8 +707,6 @@ class Pembayaran_model
             $this->db->begin_transaction();
             $transaksiDimulai = true;
 
-            // Kunci transaksi agar dua permintaan pelunasan tidak berjalan
-            // bersamaan untuk transaksi yang sama.
             $stmt = $this->db->prepare(
                 "SELECT
                     s.kode_sewa,
@@ -698,15 +730,16 @@ class Pembayaran_model
 
             if (!$stmt) {
                 throw new RuntimeException(
-                    'Pemeriksaan transaksi pelunasan gagal disiapkan.'
+                    'Pemeriksaan transaksi pelunasan gagal disiapkan: ' . $this->db->error
                 );
             }
 
             $stmt->bind_param('s', $kodeSewa);
             if (!$stmt->execute()) {
+                $err = $stmt->error;
                 $stmt->close();
                 throw new RuntimeException(
-                    'Pemeriksaan transaksi pelunasan gagal dijalankan.'
+                    'Pemeriksaan transaksi pelunasan gagal dijalankan: ' . $err
                 );
             }
 
@@ -714,18 +747,18 @@ class Pembayaran_model
             $stmt->close();
 
             if ($transaksi === null) {
-                throw new RuntimeException(
+                throw new InvalidArgumentException(
                     'Transaksi sewa tidak ditemukan.'
                 );
             }
 
-            if (!in_array(
+            if (in_array(
                 $transaksi['status_sewa'],
-                ['disetujui', 'lunas'],
+                ['keranjang', 'diajukan', 'ditolak', 'batal', 'dibatalkan'],
                 true
             )) {
-                throw new RuntimeException(
-                    'Status transaksi belum memenuhi syarat pelunasan.'
+                throw new InvalidArgumentException(
+                    'Status transaksi (' . $transaksi['status_sewa'] . ') belum memenuhi syarat pelunasan.'
                 );
             }
 
@@ -734,14 +767,14 @@ class Pembayaran_model
             $sisaKewajiban  = $totalTransaksi - $totalTerbayar;
 
             if ($totalTransaksi <= 0 || $sisaKewajiban <= 0) {
-                throw new RuntimeException(
-                    'Transaksi tidak memiliki sisa kewajiban untuk dilunasi.'
+                throw new InvalidArgumentException(
+                    'Transaksi sudah lunas atau tidak memiliki sisa kewajiban untuk dilunasi.'
                 );
             }
 
             if ($sisaKewajiban > 8388607) {
-                throw new RuntimeException(
-                    'Sisa kewajiban melebihi kapasitas kolom nominal pada database.'
+                throw new InvalidArgumentException(
+                    'Sisa kewajiban (Rp ' . number_format($sisaKewajiban, 0, ',', '.') . ') melebihi kapasitas kolom nominal pada database.'
                 );
             }
 
@@ -757,15 +790,16 @@ class Pembayaran_model
 
             if (!$stmt) {
                 throw new RuntimeException(
-                    'Pemeriksaan pelunasan sebelumnya gagal disiapkan.'
+                    'Pemeriksaan pelunasan sebelumnya gagal disiapkan: ' . $this->db->error
                 );
             }
 
             $stmt->bind_param('s', $kodeSewa);
             if (!$stmt->execute()) {
+                $err = $stmt->error;
                 $stmt->close();
                 throw new RuntimeException(
-                    'Pemeriksaan pelunasan sebelumnya gagal dijalankan.'
+                    'Pemeriksaan pelunasan sebelumnya gagal dijalankan: ' . $err
                 );
             }
 
@@ -773,8 +807,8 @@ class Pembayaran_model
             $stmt->close();
 
             if ($pelunasanAda) {
-                throw new RuntimeException(
-                    'Transaksi ini sudah memiliki record pelunasan.'
+                throw new InvalidArgumentException(
+                    'Transaksi ini sudah memiliki catatan pelunasan.'
                 );
             }
 
@@ -786,7 +820,7 @@ class Pembayaran_model
 
             if (!$hasilWaktu) {
                 throw new RuntimeException(
-                    'Waktu pembayaran gagal dibaca.'
+                    'Waktu pembayaran gagal dibaca: ' . $this->db->error
                 );
             }
 
@@ -801,7 +835,7 @@ class Pembayaran_model
                 $waktuPembayaran === ''
             ) {
                 throw new RuntimeException(
-                    'Waktu pembayaran tidak valid.'
+                    'Format waktu pembayaran dari server tidak valid.'
                 );
             }
 
@@ -823,7 +857,7 @@ class Pembayaran_model
 
             if (!$stmt) {
                 throw new RuntimeException(
-                    'Pencatatan pelunasan gagal disiapkan.'
+                    'Pencatatan pelunasan gagal disiapkan: ' . $this->db->error
                 );
             }
 
@@ -838,45 +872,15 @@ class Pembayaran_model
             );
 
             if (!$stmt->execute()) {
+                $err = $stmt->error;
                 $stmt->close();
                 throw new RuntimeException(
-                    'Pelunasan gagal disimpan.'
+                    'Pelunasan gagal disimpan ke tabel t_bayar: ' . $err
                 );
             }
             $stmt->close();
 
-            // Pelunasan berhasil dicatat; perbarui status transaksi
-            // dalam transaksi database yang sama.
-            $stmt = $this->db->prepare(
-                "UPDATE t_sewa
-                SET status_sewa = 'lunas'
-                WHERE kode_sewa = ?
-                  AND status_sewa IN ('disetujui', 'lunas')"
-            );
-
-            if (!$stmt) {
-                throw new RuntimeException(
-                    'Pembaruan status transaksi menjadi lunas gagal disiapkan.'
-                );
-            }
-
-            $stmt->bind_param('s', $kodeSewa);
-            if (!$stmt->execute()) {
-                $stmt->close();
-                throw new RuntimeException(
-                    'Status transaksi gagal diperbarui menjadi lunas.'
-                );
-            }
-
-            if ($stmt->affected_rows !== 1) {
-                $stmt->close();
-                throw new RuntimeException(
-                    'Status transaksi tidak berubah menjadi lunas. ' .
-                    'Periksa kembali status transaksi.'
-                );
-            }
-            $stmt->close();
-
+            // Tidak mengubah status_sewa di t_sewa agar tidak bentrok dengan ENUM database.
             $this->db->commit();
             $transaksiDimulai = false;
 
