@@ -44,7 +44,7 @@ fa-search"></i>
 <a href="<?= htmlspecialchars(site_url('admin'), ENT_QUOTES, 'UTF-8') ?>">
 <i class="fa fa-dashboard"></i> <span>Dashboard</span>
 </a>
-</li>
+</li> 
 <li>
 <a href="<?= htmlspecialchars(site_url('admin/madmin'), ENT_QUOTES, 'UTF-8') ?>">
 <i class="fa fa-users"></i> <span>Manajemen Admin</span>
